@@ -25,8 +25,14 @@
 #define CT_PROTOCOL "BitTorrent protocol"
 #define CT_PROTOCOL_LEN 19
 
+/* Sanity limits for buffers fed by the network. */
+#define CT_MAX_MSG (1024u * 1024u)
+#define CT_MAX_IN  (2u * 1024u * 1024u)
+#define CT_MAX_OUT (2u * 1024u * 1024u)
+
 typedef struct ct_peer {
     int fd;
+    uint32_t id;       /* stays stable while the peer array is compacted */
     int dead;          /* connection is closed, remove from engine */
     int connecting;    /* TCP connect() still in progress */
     int handshake_done;
@@ -48,6 +54,7 @@ typedef struct ct_peer {
     uint64_t downloaded;
 
     long last_recv_ms; /* monotonic ms of last socket activity */
+    long last_request_ms; /* monotonic ms of last block request or reply */
 
     ct_buf in;
     ct_buf out;

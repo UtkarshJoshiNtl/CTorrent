@@ -48,13 +48,19 @@ int ct_tracker_announce(const char *url, const uint8_t info_hash[20],
     }
 
     char query[4096];
-    snprintf(query, sizeof(query),
-             "%s?info_hash=%s&peer_id=%s&port=%d&uploaded=%llu&downloaded=%llu"
-             "&left=%llu&compact=1&numwant=50&event=%s",
-             path, enc_hash, enc_peer, port, (unsigned long long)uploaded,
-             (unsigned long long)downloaded, (unsigned long long)left, event);
+    const char *sep = strchr(path, '?') ? "&" : "?";
+    const char *ev = (event && *event) ? "&event=" : "";
+    int qlen = snprintf(query, sizeof(query),
+                        "%s%sinfo_hash=%s&peer_id=%s&port=%d&uploaded=%llu"
+                        "&downloaded=%llu&left=%llu&compact=1&numwant=50%s%s",
+                        path, sep, enc_hash, enc_peer, port,
+                        (unsigned long long)uploaded,
+                        (unsigned long long)downloaded,
+                        (unsigned long long)left, ev, ev[0] ? event : "");
     free(enc_hash);
     free(enc_peer);
+    if (qlen < 0 || (size_t)qlen >= sizeof(query))
+        return -1;
 
     uint8_t *body = NULL;
     size_t bodylen = 0;
@@ -114,6 +120,8 @@ int ct_tracker_announce(const char *url, const uint8_t info_hash[20],
                 const ct_be_node *ip = ct_be_dict_get(pd, "ip");
                 const ct_be_node *pt = ct_be_dict_get(pd, "port");
                 if (!ct_be_is_str(ip) || !ct_be_is_int(pt))
+                    continue;
+                if (pt->integer <= 0 || pt->integer > 65535)
                     continue;
                 char ipbuf[64];
                 size_t iplen = ip->len < sizeof(ipbuf) - 1 ? ip->len

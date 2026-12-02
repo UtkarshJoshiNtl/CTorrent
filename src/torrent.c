@@ -1,5 +1,6 @@
 /* .torrent parsing — wraps the bencode parser into a usable Torrent struct. */
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -7,6 +8,16 @@
 #include "bencode.h"
 #include "sha1.h"
 #include "torrent.h"
+
+static int safe_component(const char *s) {
+    if (!s || !*s)
+        return 0;
+    if (strcmp(s, ".") == 0 || strcmp(s, "..") == 0)
+        return 0;
+    if (strchr(s, '/'))
+        return 0;
+    return 1;
+}
 
 static char *be_strdup(const ct_be_node *n, size_t *len_out) {
     if (!ct_be_is_str(n))
@@ -53,11 +64,16 @@ static int read_file(const char *path, uint8_t **out, size_t *out_len) {
 static int add_announce(ct_torrent *t, const char *url) {
     if (!url || !*url)
         return 0;
-    char **nn = realloc(t->announce, (t->announce_count + 1) * sizeof(char *));
-    if (!nn)
+    char *copy = strdup(url);
+    if (!copy)
         return -1;
+    char **nn = realloc(t->announce, (t->announce_count + 1) * sizeof(char *));
+    if (!nn) {
+        free(copy);
+        return -1;
+    }
     t->announce = nn;
-    t->announce[t->announce_count++] = strdup(url);
+    t->announce[t->announce_count++] = copy;
     return 0;
 }
 
@@ -65,7 +81,8 @@ static int parse_files(const ct_be_node *info, ct_torrent *t) {
     const ct_be_node *files = ct_be_dict_get(info, "files");
     if (!files || files->type != BE_LIST) {
         const ct_be_node *len = ct_be_dict_get(info, "length");
-        if (!ct_be_is_int(len))
+        if (!ct_be_is_int(len) || len->integer < 0 ||
+            (uint64_t)len->integer > SIZE_MAX)
             return -1;
         t->total_length = (size_t)len->integer;
         return 0;
@@ -81,7 +98,8 @@ static int parse_files(const ct_be_node *info, ct_torrent *t) {
         if (fd->type != BE_DICT)
             return -1;
         const ct_be_node *flen = ct_be_dict_get(fd, "length");
-        if (!ct_be_is_int(flen))
+        if (!ct_be_is_int(flen) || flen->integer < 0 ||
+            (uint64_t)flen->integer > SIZE_MAX)
             return -1;
         const ct_be_node *fpath = ct_be_dict_get(fd, "path");
         if (!fpath || fpath->type != BE_LIST || fpath->nchildren == 0)
@@ -91,12 +109,19 @@ static int parse_files(const ct_be_node *info, ct_torrent *t) {
         if (!f->path)
             return -1;
         f->length = (size_t)flen->integer;
+        if (f->length > SIZE_MAX - total)
+            return -1;
+        t->file_count++;
         for (size_t j = 0; j < fpath->nchildren; j++) {
             const ct_be_node *comp = &fpath->children[j];
-            f->path[f->path_len++] = be_strdup(comp, NULL);
+            char *part = be_strdup(comp, NULL);
+            if (!part || !safe_component(part)) {
+                free(part);
+                return -1;
+            }
+            f->path[f->path_len++] = part;
         }
         total += f->length;
-        t->file_count++;
     }
     t->total_length = total;
     return 0;
@@ -132,11 +157,12 @@ int ct_torrent_load(const char *path, ct_torrent *t) {
     if (!ct_be_is_str(name))
         goto fail;
     t->name = be_strdup(name, NULL);
-    if (!t->name)
+    if (!t->name || !safe_component(t->name))
         goto fail;
 
     const ct_be_node *plen = ct_be_dict_get(info, "piece length");
-    if (!ct_be_is_int(plen) || plen->integer <= 0)
+    if (!ct_be_is_int(plen) || plen->integer <= 0 ||
+        (uint64_t)plen->integer > SIZE_MAX)
         goto fail;
     t->piece_length = (size_t)plen->integer;
 
@@ -144,6 +170,8 @@ int ct_torrent_load(const char *path, ct_torrent *t) {
     if (!ct_be_is_str(pieces) || pieces->len % 20 != 0)
         goto fail;
     t->piece_count = pieces->len / 20;
+    if (t->piece_count > (size_t)INT_MAX)
+        goto fail;
     t->pieces = malloc(pieces->len);
     if (!t->pieces)
         goto fail;
@@ -152,12 +180,21 @@ int ct_torrent_load(const char *path, ct_torrent *t) {
     if (parse_files(info, t) < 0)
         goto fail;
 
+    size_t expected = t->total_length / t->piece_length;
+    if (t->total_length % t->piece_length)
+        expected++;
+    if (expected != t->piece_count)
+        goto fail;
+
     const ct_be_node *announce = ct_be_dict_get(root, "announce");
     if (ct_be_is_str(announce)) {
         char *url = be_strdup(announce, NULL);
-        if (url)
-            add_announce(t, url);
+        if (!url)
+            goto fail;
+        int rc = add_announce(t, url);
         free(url);
+        if (rc < 0)
+            goto fail;
     }
     const ct_be_node *alist = ct_be_dict_get(root, "announce-list");
     if (alist && alist->type == BE_LIST) {
@@ -169,9 +206,12 @@ int ct_torrent_load(const char *path, ct_torrent *t) {
                 const ct_be_node *u = &tier->children[j];
                 if (ct_be_is_str(u)) {
                     char *url = be_strdup(u, NULL);
-                    if (url)
-                        add_announce(t, url);
+                    if (!url)
+                        goto fail;
+                    int rc = add_announce(t, url);
                     free(url);
+                    if (rc < 0)
+                        goto fail;
                 }
             }
         }

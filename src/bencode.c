@@ -43,21 +43,25 @@ static int be_parse_int_str(const uint8_t *p, const uint8_t *q, int64_t *out) {
     }
     if (p >= q || *p < '0' || *p > '9')
         return -1;
-    int64_t v = 0;
+    uint64_t v = 0;
     while (p < q) {
         if (*p < '0' || *p > '9')
             return -1;
-        v = v * 10 + (*p - '0');
-        if (v < 0)
+        uint64_t d = (uint64_t)(*p - '0');
+        if (v > ((uint64_t)INT64_MAX - d) / 10)
             return -1;
+        v = v * 10 + d;
         p++;
     }
-    *out = negative ? -v : v;
+    *out = negative ? -(int64_t)v : (int64_t)v;
     return 0;
 }
 
 static const uint8_t *be_parse_value(const uint8_t *p, const uint8_t *end,
-                                     ct_be_arena *arena, ct_be_node *out);
+                                     ct_be_arena *arena, ct_be_node *out,
+                                     int depth);
+
+#define BE_MAX_DEPTH 64
 
 static const uint8_t *be_parse_string(const uint8_t *p, const uint8_t *end,
                                       ct_be_node *out) {
@@ -79,13 +83,16 @@ static const uint8_t *be_parse_string(const uint8_t *p, const uint8_t *end,
 }
 
 static const uint8_t *be_parse_list(const uint8_t *p, const uint8_t *end,
-                                    ct_be_arena *arena, ct_be_node *out) {
+                                    ct_be_arena *arena, ct_be_node *out,
+                                    int depth) {
+    if (depth > BE_MAX_DEPTH)
+        return NULL;
     out->type = BE_LIST;
     out->start = p;
     p++; /* skip 'l' */
     while (p < end && *p != 'e') {
         ct_be_node child = {0};
-        p = be_parse_value(p, end, arena, &child);
+        p = be_parse_value(p, end, arena, &child, depth + 1);
         if (!p)
             return NULL;
         if (be_add_child(out, &child) < 0)
@@ -98,7 +105,10 @@ static const uint8_t *be_parse_list(const uint8_t *p, const uint8_t *end,
 }
 
 static const uint8_t *be_parse_dict(const uint8_t *p, const uint8_t *end,
-                                    ct_be_arena *arena, ct_be_node *out) {
+                                    ct_be_arena *arena, ct_be_node *out,
+                                    int depth) {
+    if (depth > BE_MAX_DEPTH)
+        return NULL;
     out->type = BE_DICT;
     out->start = p;
     p++; /* skip 'd' */
@@ -110,7 +120,7 @@ static const uint8_t *be_parse_dict(const uint8_t *p, const uint8_t *end,
         if (be_add_child(out, &key) < 0)
             return NULL;
         ct_be_node value = {0};
-        p = be_parse_value(p, end, arena, &value);
+        p = be_parse_value(p, end, arena, &value, depth + 1);
         if (!p)
             return NULL;
         if (be_add_child(out, &value) < 0)
@@ -123,8 +133,9 @@ static const uint8_t *be_parse_dict(const uint8_t *p, const uint8_t *end,
 }
 
 static const uint8_t *be_parse_value(const uint8_t *p, const uint8_t *end,
-                                     ct_be_arena *arena, ct_be_node *out) {
-    if (p >= end)
+                                     ct_be_arena *arena, ct_be_node *out,
+                                     int depth) {
+    if (p >= end || depth > BE_MAX_DEPTH)
         return NULL;
     switch (*p) {
     case 'i': {
@@ -139,9 +150,9 @@ static const uint8_t *be_parse_value(const uint8_t *p, const uint8_t *end,
         return out->end;
     }
     case 'l':
-        return be_parse_list(p, end, arena, out);
+        return be_parse_list(p, end, arena, out, depth);
     case 'd':
-        return be_parse_dict(p, end, arena, out);
+        return be_parse_dict(p, end, arena, out, depth);
     default:
         return be_parse_string(p, end, out);
     }
@@ -151,16 +162,25 @@ ct_be_node *ct_be_parse(const uint8_t *buf, size_t len, ct_be_arena *arena) {
     ct_be_node *root = be_alloc(arena);
     if (!root)
         return NULL;
-    const uint8_t *p = be_parse_value(buf, buf + len, arena, root);
+    const uint8_t *p = be_parse_value(buf, buf + len, arena, root, 0);
     if (!p || p != buf + len)
         return NULL;
     return root;
 }
 
+static void be_free_node(ct_be_node *node) {
+    for (size_t i = 0; i < node->nchildren; i++)
+        be_free_node(&node->children[i]);
+    free(node->children);
+    node->children = NULL;
+    node->nchildren = 0;
+    node->cap = 0;
+}
+
 void ct_be_arena_free(ct_be_arena *arena) {
     if (arena) {
         for (size_t i = 0; i < arena->len; i++)
-            free(arena->nodes[i].children);
+            be_free_node(&arena->nodes[i]);
         free(arena->nodes);
         memset(arena, 0, sizeof(*arena));
     }

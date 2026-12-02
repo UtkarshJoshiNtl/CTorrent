@@ -39,7 +39,9 @@ void ct_peer_init(ct_peer *p, int fd, const uint8_t info_hash[20],
 void ct_peer_close(ct_peer *p) {
     if (p->fd >= 0)
         close(p->fd);
+    p->fd = -1;
     free(p->bitfield);
+    p->bitfield = NULL;
     ct_buf_free(&p->in);
     ct_buf_free(&p->out);
 }
@@ -57,6 +59,10 @@ int ct_peer_send_handshake(ct_peer *p, const char peer_id[20]) {
 
 int ct_peer_send_msg(ct_peer *p, uint8_t id, const void *payload,
                      uint32_t payload_len) {
+    if (payload_len > CT_MAX_MSG - 1)
+        return -1;
+    if (p->out.len + 5 + payload_len > CT_MAX_OUT)
+        return -1;
     uint8_t hdr[5];
     wr_be32(hdr, 1 + payload_len);
     hdr[4] = id;
@@ -100,6 +106,8 @@ ssize_t ct_peer_recv(ct_peer *p) {
     uint8_t tmp[16384];
     ssize_t n = recv(p->fd, tmp, sizeof(tmp), 0);
     if (n > 0) {
+        if ((size_t)n > CT_MAX_IN - p->in.len)
+            return -1;
         if (ct_buf_append(&p->in, tmp, (size_t)n) < 0)
             return -1;
     }
@@ -164,7 +172,10 @@ int ct_peer_process(ct_peer *p) {
             ct_buf_consume(&p->in, 4);
             continue;
         }
-        if (ct_buf_available(&p->in) < 4u + mlen)
+        if (mlen > CT_MAX_MSG)
+            return -1;
+        size_t need = 4 + (size_t)mlen;
+        if (ct_buf_available(&p->in) < need)
             return 0;
         const uint8_t *msg = head + 4;
         uint8_t id = msg[0];
@@ -222,6 +233,6 @@ int ct_peer_process(ct_peer *p) {
         default:
             break;
         }
-        ct_buf_consume(&p->in, 4u + mlen);
+        ct_buf_consume(&p->in, need);
     }
 }

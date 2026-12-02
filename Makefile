@@ -23,10 +23,10 @@ debug: ctorrent
 test: tests/test_unit
 	./tests/test_unit
 
-tests/test_unit: tests/test_unit.c src/sha1.c src/bencode.c \
-                 src/sha1.h src/bencode.h
+tests/test_unit: tests/test_unit.c src/sha1.c src/bencode.c src/net.c \
+                 src/sha1.h src/bencode.h src/net.h
 	$(CC) $(CPPFLAGS) -O2 -Wall -Wextra -Wpedantic -std=c11 -Isrc \
-	    -o $@ tests/test_unit.c src/sha1.c src/bencode.c
+	    -o $@ tests/test_unit.c src/sha1.c src/bencode.c src/net.c
 
 e2e: ctorrent
 	python3 e2e/run_e2e.py

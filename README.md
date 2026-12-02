@@ -30,8 +30,8 @@ the SHA-1 verification are all ordinary code you can read top to bottom.
 - Piece verification against the torrent's SHA-1 digests
 - Seeding (uploads verified pieces) or `-S` to exit on completion
 - Multi-file torrents (`files` + `length` forms), zero-fill of sparse ranges
-- Stall watchdog: resets stuck request windows, drops idle peers, rotates
-  trackers on failure
+- Stall watchdog: drops requests from stalled peers, disconnects idle ones,
+  rotates trackers on failure
 
 ## Not included (by design)
 
@@ -43,7 +43,7 @@ the SHA-1 verification are all ordinary code you can read top to bottom.
 
 ```sh
 make            # ctorrent binary
-make test       # SHA-1 vectors + bencode parse tests
+make test       # SHA-1, bencode and URL parser tests
 make debug      # ASan/UBSan build
 ```
 

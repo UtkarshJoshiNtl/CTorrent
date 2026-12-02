@@ -20,7 +20,7 @@ import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-PIECE_LEN = 16384
+PIECE_LEN = 65536
 PEER_ID = b"-CT0001-1234567890ab"
 TRACKER_PORT = 6970
 SEEDER_PORT = 6971
@@ -78,6 +78,8 @@ class Seeder(threading.Thread):
         self.data = data
         self.ihash = ihash
         self.port = SEEDER_PORT
+        self.duplicates = 0
+        self.lock = threading.Lock()
 
     def run(self):
         sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -101,8 +103,10 @@ class Seeder(threading.Thread):
             conn.sendall(b"\x13BitTorrent protocol"
                          b"\x00\x00\x00\x00\x00\x00\x00\x00"
                          + self.ihash + PEER_ID)
-            blen = (len(self.data) // PIECE_LEN + 7) // 8
+            npieces = (len(self.data) + PIECE_LEN - 1) // PIECE_LEN
+            blen = (npieces + 7) // 8
             conn.sendall(struct.pack(">IB", 1 + blen, 5) + b"\xff" * blen)
+            seen = set()
             while True:
                 hdr = recv_exact(conn, 4)
                 if not hdr:
@@ -116,6 +120,11 @@ class Seeder(threading.Thread):
                     conn.sendall(struct.pack(">IB", 1, 1))
                 elif mid == 6:  # request -> piece
                     idx, begin, length = struct.unpack(">III", payload)
+                    key = (idx, begin, length)
+                    with self.lock:
+                        if key in seen:
+                            self.duplicates += 1
+                        seen.add(key)
                     block = self.data[idx * PIECE_LEN + begin:
                                       idx * PIECE_LEN + begin + length]
                     conn.sendall(struct.pack(">IBI", 9 + len(block), 7, idx)
@@ -149,7 +158,8 @@ def main():
 
     tracker = ThreadingHTTPServer(("127.0.0.1", TRACKER_PORT), TrackerHandler)
     threading.Thread(target=tracker.serve_forever, daemon=True).start()
-    Seeder(data, ihash).start()
+    seeder = Seeder(data, ihash)
+    seeder.start()
 
     proc = subprocess.run(
         [CLIENT, "-o", os.path.join(work, "out"), "-p", str(CLIENT_PORT), "-S",
@@ -160,12 +170,18 @@ def main():
 
     got_path = os.path.join(work, "out", "e2e.bin")
     got = open(got_path, "rb").read() if os.path.exists(got_path) else b""
-    if got == data:
-        print("E2E PASS: %d bytes match, %d pieces"
-              % (len(got), len(pieces) // 20))
-        return 0
-    print("E2E FAIL: got %d bytes, want %d" % (len(got), len(data)))
-    return 1
+    if got != data:
+        print("E2E FAIL: got %d bytes, want %d" % (len(got), len(data)))
+        return 1
+    if proc.returncode != 0:
+        print("E2E FAIL: client exited with %d" % proc.returncode)
+        return 1
+    if seeder.duplicates:
+        print("E2E FAIL: %d duplicate block requests" % seeder.duplicates)
+        return 1
+    print("E2E PASS: %d bytes match, %d pieces"
+          % (len(got), len(pieces) // 20))
+    return 0
 
 
 if __name__ == "__main__":

@@ -107,11 +107,21 @@ static int active_start(ct_engine *e, int idx) {
     if (slot < 0)
         return -1;
     size_t pl = piece_len(e, idx);
-    e->active[slot].buf = malloc(pl);
-    if (!e->active[slot].buf)
+    size_t nblocks = (size_t)blocks_of(e, idx);
+    uint8_t *buf = malloc(pl);
+    uint64_t *req = calloc(e->block_words, sizeof(uint64_t));
+    uint32_t *owner = calloc(nblocks, sizeof(uint32_t));
+    if (!buf || !req || !owner) {
+        free(buf);
+        free(req);
+        free(owner);
         return -1;
-    memset(e->active[slot].buf, 0, pl);
+    }
+    memset(buf, 0, pl);
+    e->active[slot].buf = buf;
     e->active[slot].buf_len = pl;
+    e->active[slot].req = req;
+    e->active[slot].req_owner = owner;
     e->active[slot].index = idx;
     return 0;
 }
@@ -121,9 +131,58 @@ static void active_release(ct_engine *e, int idx) {
     if (slot < 0)
         return;
     free(e->active[slot].buf);
+    free(e->active[slot].req);
+    free(e->active[slot].req_owner);
     e->active[slot].buf = NULL;
+    e->active[slot].req = NULL;
+    e->active[slot].req_owner = NULL;
     e->active[slot].buf_len = 0;
     e->active[slot].index = -1;
+    if (idx >= 0 && (size_t)idx < e->tor.piece_count)
+        e->piece_inflight[idx] = 0;
+}
+
+static int req_get(const ct_engine *e, int slot, int block) {
+    size_t w = (size_t)(block / 64);
+    return (int)((e->active[slot].req[w] >> (block % 64)) & 1);
+}
+
+static void req_set(ct_engine *e, int slot, int block, uint32_t owner) {
+    size_t w = (size_t)(block / 64);
+    e->active[slot].req[w] |= 1ULL << (block % 64);
+    e->active[slot].req_owner[block] = owner;
+}
+
+static void req_clear(ct_engine *e, int slot, int block) {
+    size_t w = (size_t)(block / 64);
+    e->active[slot].req[w] &= ~(1ULL << (block % 64));
+    e->active[slot].req_owner[block] = 0;
+}
+
+static void unrequest_block(ct_engine *e, int piece, int block) {
+    int slot = active_index(e, piece);
+    if (slot < 0 || !req_get(e, slot, block))
+        return;
+    req_clear(e, slot, block);
+    if (e->piece_inflight[piece] > 0)
+        e->piece_inflight[piece]--;
+}
+
+static void drop_peer_requests(ct_engine *e, ct_peer *p) {
+    for (int a = 0; a < ACTIVE_CAP; a++) {
+        int idx = e->active[a].index;
+        if (idx < 0)
+            continue;
+        int nblocks = blocks_of(e, idx);
+        for (int b = 0; b < nblocks; b++) {
+            if (!req_get(e, a, b) || e->active[a].req_owner[b] != p->id)
+                continue;
+            req_clear(e, a, b);
+            if (e->piece_inflight[idx] > 0)
+                e->piece_inflight[idx]--;
+        }
+    }
+    p->blocks_in_flight = 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -242,6 +301,8 @@ static int disk_write_range(ct_engine *e, size_t abs_off, const uint8_t *data,
             return -1;
         if (fwrite(data, 1, avail, e->files[fi]) != avail)
             return -1;
+        if (fflush(e->files[fi]) != 0)
+            return -1;
         data += avail;
         abs_off += avail;
         len -= avail;
@@ -271,6 +332,13 @@ static int disk_read_range(ct_engine *e, size_t abs_off, uint8_t *data,
     return 0;
 }
 
+static int flush_files(ct_engine *e) {
+    for (size_t i = 0; i < e->file_count; i++)
+        if (e->files[i] && fflush(e->files[i]) != 0)
+            return -1;
+    return 0;
+}
+
 /* ------------------------------------------------------------------ */
 /* peer management                                                     */
 
@@ -292,8 +360,12 @@ static void engine_peer_add(ct_engine *e, int fd, int outgoing) {
     ct_peer *p = &e->peers[e->peer_count++];
     ct_peer_init(p, fd, e->tor.info_hash, (int)e->tor.piece_count);
     p->engine = e;
+    p->id = ++e->next_peer_id;
+    if (p->id == 0)
+        p->id = ++e->next_peer_id;
     p->connecting = outgoing;
     p->last_recv_ms = e->now_ms;
+    p->last_request_ms = e->now_ms;
     if (!outgoing)
         ct_peer_send_handshake(p, e->peer_id);
 }
@@ -320,6 +392,7 @@ static void compact_peers(ct_engine *e) {
     size_t w = 0;
     for (size_t i = 0; i < e->peer_count; i++) {
         if (e->peers[i].dead) {
+            drop_peer_requests(e, &e->peers[i]);
             ct_peer_close(&e->peers[i]);
             continue;
         }
@@ -349,13 +422,12 @@ static int pick_block(ct_engine *e, ct_peer *peer, uint32_t *o_index,
         int bl = blocks_of(e, idx);
         if (piece_all_received(e, idx))
             continue;
-        if (e->piece_inflight[idx] >= (uint16_t)bl)
-            continue;
         for (int b = 0; b < bl; b++) {
-            if (!block_get(e, idx, b)) {
+            if (!block_get(e, idx, b) && !req_get(e, a, b)) {
                 *o_index = (uint32_t)idx;
                 *o_begin = (uint32_t)(b * CT_BLOCK);
                 *o_len = (uint32_t)block_len(e, idx, b);
+                req_set(e, a, b, peer->id);
                 e->piece_inflight[idx]++;
                 return 1;
             }
@@ -392,9 +464,13 @@ static int pick_block(ct_engine *e, ct_peer *peer, uint32_t *o_index,
         return 0;
     if (active_start(e, best) < 0)
         return 0;
+    int slot = active_index(e, best);
+    if (slot < 0)
+        return 0;
     *o_index = (uint32_t)best;
     *o_begin = 0;
     *o_len = (uint32_t)block_len(e, best, 0);
+    req_set(e, slot, 0, peer->id);
     e->piece_inflight[best]++;
     return 1;
 }
@@ -413,11 +489,12 @@ static void schedule_requests(ct_engine *e) {
             if (!pick_block(e, p, &idx, &begin, &len))
                 break;
             if (ct_peer_send_request(p, idx, begin, len) < 0) {
-                p->blocks_in_flight--;
+                unrequest_block(e, (int)idx, (int)(begin / CT_BLOCK));
                 p->dead = 1;
                 break;
             }
             p->blocks_in_flight++;
+            p->last_request_ms = e->now_ms;
         }
     }
 }
@@ -443,9 +520,10 @@ void ct_engine_on_handshake(void *eng, ct_peer *peer) {
 }
 
 void ct_engine_on_choke(void *eng, ct_peer *peer, int choking) {
-    (void)eng;
-    (void)peer;
+    ct_engine *e = eng;
     (void)choking;
+    if (choking)
+        drop_peer_requests(e, peer);
 }
 
 void ct_engine_on_interest(void *eng, ct_peer *peer, int interested) {
@@ -477,9 +555,9 @@ void ct_engine_on_request(void *eng, ct_peer *peer, uint32_t index,
         return;
     if (!e->piece_done[index])
         return;
-    if (length == 0 || length > CT_BLOCK)
+    if (length == 0 || length > CT_BLOCK || begin % CT_BLOCK != 0)
         return;
-    if (begin + length > piece_len(e, index))
+    if ((uint64_t)begin + length > piece_len(e, index))
         return;
     uint8_t *block = malloc(length);
     if (!block)
@@ -489,10 +567,14 @@ void ct_engine_on_request(void *eng, ct_peer *peer, uint32_t index,
         free(block);
         return;
     }
-    if (ct_peer_send_msg(peer, CT_MSG_PIECE, block, length) == 0)
-        peer->uploaded += length;
-    free(block);
+    if (ct_peer_send_msg(peer, CT_MSG_PIECE, block, length) < 0) {
+        peer->dead = 1;
+        free(block);
+        return;
+    }
+    peer->uploaded += length;
     e->uploaded += length;
+    free(block);
 }
 
 void ct_engine_on_piece(void *eng, ct_peer *peer, uint32_t index,
@@ -500,34 +582,47 @@ void ct_engine_on_piece(void *eng, ct_peer *peer, uint32_t index,
     ct_engine *e = eng;
     if (index >= e->tor.piece_count)
         return;
+    if (peer->blocks_in_flight > 0)
+        peer->blocks_in_flight--;
     if (e->piece_done[index])
         return;
-    if (begin % CT_BLOCK != 0 || len > CT_BLOCK)
+    if (begin % CT_BLOCK != 0 || len == 0 || len > CT_BLOCK)
         return;
-    if (begin + len > piece_len(e, index))
+    if ((uint64_t)begin + len > piece_len(e, index))
+        return;
+    int block = (int)(begin / CT_BLOCK);
+    if (block >= blocks_of(e, index))
+        return;
+    if (len != block_len(e, index, block))
         return;
     int a = active_index(e, (int)index);
     if (a < 0)
         return;
+    if (!req_get(e, a, block) || e->active[a].req_owner[block] != peer->id)
+        return;
     memcpy(e->active[a].buf + begin, data, len);
-    block_set(e, (int)index, (int)(begin / CT_BLOCK));
+    block_set(e, (int)index, block);
+    req_clear(e, a, block);
     if (e->piece_inflight[index] > 0)
         e->piece_inflight[index]--;
-    if (peer->blocks_in_flight > 0)
-        peer->blocks_in_flight--;
     e->downloaded_wire += len;
     e->last_recv = e->now_ms;
+    peer->last_request_ms = e->now_ms;
 
     if (piece_all_received(e, (int)index)) {
         size_t pl = piece_len(e, index);
         uint8_t digest[20];
         ct_sha1(e->active[a].buf, pl, digest);
         if (memcmp(digest, e->tor.pieces + (size_t)index * 20, 20) == 0) {
+            if (disk_write_range(e, (size_t)index * e->tor.piece_length,
+                                 e->active[a].buf, pl) < 0) {
+                fprintf(stderr, "\nctorrent: disk write failed\n");
+                e->failed = 1;
+                e->running = 0;
+                return;
+            }
             e->piece_done[index] = 1;
             e->downloaded_bytes += pl;
-            if (disk_write_range(e, (size_t)index * e->tor.piece_length,
-                                 e->active[a].buf, pl) < 0)
-                fprintf(stderr, "\nctorrent: disk write failed\n");
             active_release(e, (int)index);
             for (size_t i = 0; i < e->peer_count; i++) {
                 ct_peer *q = &e->peers[i];
@@ -537,6 +632,7 @@ void ct_engine_on_piece(void *eng, ct_peer *peer, uint32_t index,
         } else {
             e->piece_attempts[index]++;
             block_clear_all(e, (int)index);
+            active_release(e, (int)index);
             fprintf(stderr, "\nctorrent: piece %u failed SHA-1 (attempt %u/%d)\n",
                     index, e->piece_attempts[index], MAX_ATTEMPTS);
         }
@@ -552,45 +648,73 @@ static int do_announce(ct_engine *e, const char *event,
         return -1;
     if (e->next_tracker >= e->tor.announce_count)
         e->next_tracker = 0;
-    const char *url = e->tor.announce[e->next_tracker];
-    uint64_t left = e->tor.total_length - e->downloaded_bytes;
-    int rc = ct_tracker_announce(url, e->tor.info_hash, e->peer_id,
-                                 e->listen_port, e->uploaded,
-                                 e->downloaded_wire, left, event, 8000, res);
-    if (rc == 0 && !res->failure)
-        e->next_tracker = (e->next_tracker + 1) % e->tor.announce_count;
-    return rc;
+    size_t idx = e->next_tracker;
+    e->next_tracker = (idx + 1) % e->tor.announce_count;
+    uint64_t left = 0;
+    if (e->downloaded_bytes < e->tor.total_length)
+        left = (uint64_t)(e->tor.total_length - e->downloaded_bytes);
+    return ct_tracker_announce(e->tor.announce[idx], e->tor.info_hash,
+                               e->peer_id, e->listen_port, e->uploaded,
+                               e->downloaded_wire, left, event, 8000, res);
 }
 
-int ct_engine_start(ct_engine *e) {
-    ct_announce_result res;
-    if (do_announce(e, "started", &res) == 0) {
-        if (res.failure)
-            fprintf(stderr, "ctorrent: tracker error: %s\n", res.failure);
-        else if (res.interval > 0)
-            e->announce_interval = res.interval;
-        engine_add_peer_addrs(e, res.peers, res.peer_count);
-        ct_tracker_result_free(&res);
-    } else {
-        fprintf(stderr, "ctorrent: tracker announce failed\n");
+/* Merge a tracker response into the engine. Returns -1 if the tracker
+ * itself reported a failure or sent something unusable. */
+static int apply_announce(ct_engine *e, ct_announce_result *res) {
+    if (res->failure) {
+        fprintf(stderr, "ctorrent: tracker error: %s\n", res->failure);
+        return -1;
     }
-    e->now_ms = now_ms();
-    e->next_announce = e->now_ms + (long)e->announce_interval * 1000;
+    int iv = res->interval;
+    if (iv < 60)
+        iv = 60;
+    if (iv > 7200)
+        iv = 7200;
+    e->announce_interval = iv;
+    engine_add_peer_addrs(e, res->peers, res->peer_count);
     return 0;
 }
 
-void ct_engine_reannounce(ct_engine *e) {
-    ct_announce_result res;
-    if (do_announce(e, "", &res) == 0) {
-        if (res.failure)
-            fprintf(stderr, "ctorrent: tracker error: %s\n", res.failure);
-        else {
-            if (res.interval > 0)
-                e->announce_interval = res.interval;
-            engine_add_peer_addrs(e, res.peers, res.peer_count);
+int ct_engine_start(ct_engine *e) {
+    e->now_ms = now_ms();
+    int ok = 0;
+    for (size_t i = 0; i < e->tor.announce_count; i++) {
+        ct_announce_result res;
+        if (do_announce(e, "started", &res) != 0) {
+            fprintf(stderr, "ctorrent: tracker announce failed\n");
+            continue;
         }
+        ok = apply_announce(e, &res) == 0;
         ct_tracker_result_free(&res);
+        if (ok)
+            break;
     }
+    if (ok) {
+        e->announced_started = 1;
+    } else {
+        fprintf(stderr, "ctorrent: no tracker accepted the announce\n");
+        e->announce_interval = 60;
+    }
+    e->next_announce = e->now_ms + (long)e->announce_interval * 1000;
+    return ok ? 0 : -1;
+}
+
+int ct_engine_reannounce(ct_engine *e) {
+    ct_announce_result res;
+    e->now_ms = now_ms();
+    if (do_announce(e, "", &res) != 0) {
+        fprintf(stderr, "ctorrent: tracker announce failed\n");
+        e->next_announce = e->now_ms + 60000;
+        return -1;
+    }
+    int rc = apply_announce(e, &res);
+    ct_tracker_result_free(&res);
+    if (rc < 0) {
+        e->next_announce = e->now_ms + 60000;
+        return -1;
+    }
+    e->next_announce = e->now_ms + (long)e->announce_interval * 1000;
+    return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -634,11 +758,23 @@ static int listen_setup(ct_engine *e) {
     sa.sin_family = AF_INET;
     sa.sin_addr.s_addr = htonl(INADDR_ANY);
     sa.sin_port = htons((uint16_t)e->listen_port);
-    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0 ||
-        listen(fd, 32) < 0) {
+    if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+        /* Requested port is taken; fall back to any free port. */
+        sa.sin_port = 0;
+        if (bind(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
+            close(fd);
+            return -1;
+        }
+    }
+    if (listen(fd, 32) < 0) {
         close(fd);
         return -1;
     }
+    socklen_t slen = sizeof(sa);
+    if (getsockname(fd, (struct sockaddr *)&sa, &slen) == 0)
+        e->listen_port = ntohs(sa.sin_port);
+    else
+        e->listen_port = 0;
     int fl = fcntl(fd, F_GETFL, 0);
     fcntl(fd, F_SETFL, fl | O_NONBLOCK);
     e->listen_fd = fd;
@@ -753,16 +889,18 @@ int ct_engine_run(ct_engine *e) {
             }
         }
 
-        /* stall watchdog: unstick request windows, drop idle peers */
+        /* stall watchdog: drop requests from peers that stopped sending */
         if (e->now_ms - last_stall_check >= STALL_RESET_MS) {
             last_stall_check = e->now_ms;
             for (size_t i = 0; i < e->peer_count; i++) {
                 ct_peer *p = &e->peers[i];
-                if (!p->dead && !p->connecting &&
-                    e->now_ms - p->last_recv_ms > PEER_IDLE_MS)
+                if (p->dead || p->connecting)
+                    continue;
+                if (e->now_ms - p->last_recv_ms > PEER_IDLE_MS)
                     p->dead = 1;
-                else if (!p->dead)
-                    p->blocks_in_flight = 0;
+                else if (p->blocks_in_flight > 0 &&
+                         e->now_ms - p->last_request_ms > STALL_RESET_MS)
+                    drop_peer_requests(e, p);
             }
         }
 
@@ -776,15 +914,19 @@ int ct_engine_run(ct_engine *e) {
             print_status(e);
             e->next_progress = e->now_ms + 2000;
         }
-        if (!e->complete && e->now_ms >= e->next_announce) {
+        if (e->now_ms >= e->next_announce)
             ct_engine_reannounce(e);
-            e->next_announce = e->now_ms + (long)e->announce_interval * 1000;
-        }
 
         schedule_requests(e);
         free(pfds);
 
         if (!e->complete && e->downloaded_bytes >= e->tor.total_length) {
+            if (flush_files(e) < 0) {
+                fprintf(stderr, "\nctorrent: could not flush output files\n");
+                e->failed = 1;
+                e->running = 0;
+                continue;
+            }
             e->complete = 1;
             fprintf(stderr,
                     "\nctorrent: download complete — %zu bytes (%zu pieces)\n",
@@ -802,6 +944,8 @@ int ct_engine_run(ct_engine *e) {
     }
 
     fprintf(stderr, "\n");
+    if (e->failed || !e->complete)
+        return -1;
     return 0;
 }
 
@@ -833,7 +977,7 @@ int ct_engine_init(ct_engine *e, const ct_torrent *t, const char *peer_id,
     e->block_words = (max_blocks + 63) / 64;
     e->piece_blocks = calloc((size_t)t->piece_count * e->block_words,
                              sizeof(uint64_t));
-    e->piece_inflight = calloc(t->piece_count, sizeof(uint16_t));
+    e->piece_inflight = calloc(t->piece_count, sizeof(uint32_t));
     e->piece_attempts = calloc(t->piece_count, 1);
     if (!e->piece_done || !e->piece_blocks || !e->piece_inflight ||
         !e->piece_attempts)
@@ -847,9 +991,10 @@ int ct_engine_init(ct_engine *e, const ct_torrent *t, const char *peer_id,
 
     if (disk_setup(e) < 0)
         return -1;
-    if (listen_setup(e) < 0)
-        fprintf(stderr, "ctorrent: warning: could not open listen port %d\n",
-                port);
+    if (listen_setup(e) < 0) {
+        e->listen_port = 0;
+        fprintf(stderr, "ctorrent: warning: could not open a listen port\n");
+    }
     return 0;
 }
 
@@ -858,22 +1003,36 @@ void ct_engine_destroy(ct_engine *e) {
         return;
     if (g_eng == e)
         g_eng = NULL;
+
+    if (e->announced_started && e->tor.announce_count > 0) {
+        ct_announce_result res;
+        for (size_t i = 0; i < e->tor.announce_count; i++) {
+            if (do_announce(e, "stopped", &res) == 0) {
+                ct_tracker_result_free(&res);
+                break;
+            }
+        }
+        e->announced_started = 0;
+    }
+
     if (e->listen_fd >= 0)
         close(e->listen_fd);
     for (size_t i = 0; i < e->peer_count; i++)
-        if (!e->peers[i].dead)
-            ct_peer_close(&e->peers[i]);
+        ct_peer_close(&e->peers[i]);
     free(e->peers);
     free(e->piece_done);
     free(e->piece_blocks);
     free(e->piece_inflight);
     free(e->piece_attempts);
-    for (int i = 0; i < ACTIVE_CAP; i++)
+    for (int i = 0; i < ACTIVE_CAP; i++) {
         free(e->active[i].buf);
+        free(e->active[i].req);
+        free(e->active[i].req_owner);
+    }
     if (e->files) {
         for (size_t i = 0; i < e->file_count; i++)
-            if (e->files[i])
-                fclose(e->files[i]);
+            if (e->files[i] && fclose(e->files[i]) != 0)
+                fprintf(stderr, "ctorrent: error closing output file\n");
     }
     free(e->files);
     free(e->file_start);

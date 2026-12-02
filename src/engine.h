@@ -12,6 +12,8 @@ typedef struct ct_active_piece {
     int index;      /* -1 = free slot */
     uint8_t *buf;   /* assembled block data for this piece */
     size_t buf_len;
+    uint64_t *req;      /* blocks we have asked for */
+    uint32_t *req_owner; /* peer id that owns each request */
 } ct_active_piece;
 
 typedef struct ct_engine {
@@ -25,7 +27,7 @@ typedef struct ct_engine {
     /* download state */
     uint8_t *piece_done;      /* piece_count */
     uint64_t *piece_blocks;   /* received-block bitmask: piece_count * block_words */
-    uint16_t *piece_inflight; /* outstanding requests per piece */
+    uint32_t *piece_inflight; /* outstanding requests per piece */
     uint8_t *piece_attempts;  /* failed verifications per piece */
     size_t block_words;       /* uint64 words needed for one piece's blocks */
     size_t downloaded_bytes;
@@ -44,7 +46,9 @@ typedef struct ct_engine {
     int listen_fd;
     int running;
     int complete;
+    int failed;
     int announced_started;
+    uint32_t next_peer_id;
 
     uint64_t uploaded;        /* bytes served */
     uint64_t downloaded_wire; /* bytes received */
@@ -72,7 +76,7 @@ void ct_engine_destroy(ct_engine *e);
 int ct_engine_start(ct_engine *e);
 
 /* Re-announce to the next tracker, merge new peers. */
-void ct_engine_reannounce(ct_engine *e);
+int ct_engine_reannounce(ct_engine *e);
 
 /* Run the event loop until download finishes or interrupted. */
 int ct_engine_run(ct_engine *e);

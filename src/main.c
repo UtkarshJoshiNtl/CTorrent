@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "engine.h"
@@ -23,9 +24,10 @@ static void make_peer_id(char out[20]) {
     static const char *alnum =
         "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     memcpy(out, "-CT0001-", 8);
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
     FILE *f = fopen("/dev/urandom", "rb");
     for (int i = 8; i < 20; i++) {
-        unsigned char c = (unsigned char)rand();
+        unsigned char c;
         if (f && fread(&c, 1, 1, f) == 1)
             out[i] = alnum[c % 62];
         else
@@ -46,7 +48,8 @@ static void print_torrent_info(const ct_torrent *t) {
     printf("info hash:       %s\n", hex);
     if (t->files)
         printf("files:           %zu\n", t->file_count);
-    printf("tracker:         %s\n", t->announce[0]);
+    if (t->announce_count > 0)
+        printf("tracker:         %s\n", t->announce[0]);
 }
 
 int main(int argc, char **argv) {
@@ -111,8 +114,8 @@ int main(int argc, char **argv) {
     }
 
     ct_engine_start(&engine);
-    ct_engine_run(&engine);
+    int rc = ct_engine_run(&engine);
     ct_engine_destroy(&engine);
     ct_torrent_free(&tor);
-    return 0;
+    return rc < 0 ? 1 : 0;
 }
